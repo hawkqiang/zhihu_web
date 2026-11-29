@@ -143,12 +143,20 @@
   }
 
   async function appRaw(path, query) {
-    var suffix = query ? '?' + new URLSearchParams(query).toString() : '';
-    var url = APP_BASE + path + suffix;
+    var url;
+    var headerPath = path;
+    if (String(path || '').indexOf(APP_BASE + '/') === 0) {
+      var parsed = new URL(path);
+      headerPath = parsed.pathname;
+      url = parsed.href;
+    } else {
+      var suffix = query ? '?' + new URLSearchParams(query).toString() : '';
+      url = APP_BASE + path + suffix;
+    }
     var response = await global.ZW.host.request({
       url: url,
       method: 'GET',
-      headers: appHeaders(path, query)
+      headers: appHeaders(headerPath, query)
     });
     var payload = null;
     try {
@@ -189,6 +197,10 @@
   // --------------------------------------------------------------- requests
 
   async function raw(path) {
+    if (String(path || '').indexOf(BASE + '/') === 0) {
+      var parsed = new URL(path);
+      path = parsed.pathname + parsed.search;
+    }
     var host = global.ZW.host;
     var headers = await headersFor(path);
     var response = await host.request({ url: BASE + path, method: 'GET', headers: headers });
@@ -241,24 +253,49 @@
     return appRaw('/topstory/hot-list', { limit: 50 });
   }
 
-  async function recommend(page) {
-    var number = Math.max(1, page || 1);
+  function safeNextUrl(next, expectedOrigin) {
+    if (!next) return '';
+    try {
+      var url = new URL(next, expectedOrigin);
+      return url.origin === expectedOrigin ? url.href : '';
+    } catch (error) {
+      return '';
+    }
+  }
+
+  async function recommendPage(nextUrl) {
     if (session.signedIn) {
-      return raw('/api/v3/feed/topstory/recommend?desktop=true&page_number=' + number +
-        '&limit=10&action=down&ad_interval=-1');
+      var webPath = nextUrl
+        ? safeNextUrl(nextUrl, BASE)
+        : '/api/v3/feed/topstory/recommend?desktop=true&page_number=1&limit=15&action=down&ad_interval=-1';
+      if (!webPath) {
+        return { data: [], paging: { is_end: true } };
+      }
+      return raw(webPath);
+    }
+    if (nextUrl) {
+      var appNext = safeNextUrl(nextUrl, APP_BASE);
+      if (appNext) {
+        return appRaw(appNext);
+      }
+      var guestNext = safeNextUrl(nextUrl, BASE);
+      if (guestNext) {
+        return raw(guestNext);
+      }
+      return { data: [], paging: { is_end: true } };
     }
     var query = {
       action: 'down',
       ad_interval: -10,
       after_id: 0,
       end_offset: 0,
-      page_number: number,
-      start_type: number === 1 ? 'cold' : 'warm',
+      page_number: 1,
+      start_type: 'cold',
       refresh_scene: 0,
       device: 'pad',
       short_container_setting_value: 0,
       include_guide_relation: false,
-      is_feed_first_request: number === 1 ? 1 : 0
+      is_feed_first_request: 1
     };
     try {
       var res = await appRaw('/topstory/recommend', query);
@@ -268,7 +305,11 @@
     } catch (error) {
       // Fall back to the browser guest explore feed when the app endpoint rejects.
     }
-    return raw('/api/v3/explore/guest/feeds?limit=15&ws_qiangzhisafe=0');
+    return raw('/api/v3/explore/guest/feeds?limit=30&ws_qiangzhisafe=0');
+  }
+
+  async function recommend(nextUrl) {
+    return recommendPage(typeof nextUrl === 'string' ? nextUrl : '');
   }
 
   function following() {

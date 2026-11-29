@@ -23,6 +23,29 @@
   var currentRoute = '';
   var requestToken = 0;
 
+  var recommendState = {
+    items: [],
+    seen: new Set(),
+    nextUrl: '',
+    isEnd: false,
+    loadedAt: 0,
+    signedIn: false
+  };
+
+  function resetRecommend() {
+    recommendState.items = [];
+    recommendState.seen = new Set();
+    recommendState.nextUrl = '';
+    recommendState.isEnd = false;
+    recommendState.loadedAt = 0;
+    recommendState.signedIn = api.session.signedIn;
+  }
+
+  function clearAllCache() {
+    cache.clear();
+    resetRecommend();
+  }
+
   // --------------------------------------------------------------- utilities
 
   function el(html) {
@@ -145,7 +168,7 @@
       renderAccount();
       if (session.signedIn) {
         toast('登录成功：' + (session.name || '已登录'));
-        cache.clear();
+        clearAllCache();
         render();
       } else {
         toast('未检测到登录状态', 'error');
@@ -263,26 +286,117 @@
     }, 'https://www.zhihu.com/hot');
   }
 
-  var recommendPage = 1;
+  var RECOMMEND_INITIAL_TARGET = 30;
+  var RECOMMEND_MORE_TARGET = 24;
 
-  function viewRecommend() {
+  async function loadRecommendBatch(targetCount) {
+    var added = [];
+    var maxPages = 8;
+    var pages = 0;
+    while (added.length < targetCount && !recommendState.isEnd && pages < maxPages) {
+      pages += 1;
+      var payload = await api.recommend(recommendState.nextUrl);
+      var rows = (payload && payload.dataV1 && payload.dataV1.length) ? payload.dataV1 : ((payload && payload.data) || []);
+      stashFeedTargets(rows);
+      var normalized = R.normalize(rows, 'feed');
+      normalized.forEach(function (item) {
+        var key = R.routeFor(item) || (item.kind + ':' + item.title);
+        if (recommendState.seen.has(key)) {
+          return;
+        }
+        recommendState.seen.add(key);
+        recommendState.items.push(item);
+        added.push(item);
+      });
+      var paging = (payload && payload.paging) || {};
+      var next = paging.next || '';
+      if (!next || paging.is_end || next === recommendState.nextUrl) {
+        recommendState.isEnd = true;
+        recommendState.nextUrl = '';
+        break;
+      }
+      recommendState.nextUrl = next;
+      if (!rows.length) {
+        recommendState.isEnd = true;
+        break;
+      }
+    }
+    recommendState.loadedAt = Date.now();
+    recommendState.signedIn = api.session.signedIn;
+    return added;
+  }
+
+  function viewRecommend(forceRefresh) {
     setCrumb('推荐');
-    setView(skeleton(6));
+    var canReuse = !forceRefresh &&
+      recommendState.items.length > 0 &&
+      recommendState.signedIn === api.session.signedIn &&
+      (Date.now() - recommendState.loadedAt < CACHE_TTL * 5);
+
+    if (!canReuse) {
+      setView(skeleton(8));
+    }
+
     return guard(async function (token) {
-      var payload = await cached('recommend:' + recommendPage, function () { return api.recommend(recommendPage); });
+      if (!canReuse) {
+        resetRecommend();
+        await loadRecommendBatch(RECOMMEND_INITIAL_TARGET);
+      }
       if (token !== requestToken) {
         return;
       }
-      var rows = (payload.dataV1 && payload.dataV1.length) ? payload.dataV1 : (payload.data || []);
-      stashFeedTargets(rows);
-      var items = R.normalize(rows, 'feed');
-      setView(cardList(items, {
-        footer: feedFooter('换一批', function () {
-          recommendPage += 1;
-          cache.delete('recommend:' + recommendPage);
-          viewRecommend();
-        })
-      }));
+
+      var container = el('<div></div>');
+      var bar = el(
+        '<div class="feed-bar">' +
+        '<span class="feed-count">已加载 ' + recommendState.items.length + ' 条推荐</span>' +
+        '<button type="button" class="btn feed-refresh">刷新推荐</button>' +
+        '</div>'
+      );
+      var countSpan = bar.querySelector('.feed-count');
+      bar.querySelector('.feed-refresh').addEventListener('click', function () {
+        viewRecommend(true);
+      });
+      container.appendChild(bar);
+
+      var list = cardList(recommendState.items);
+      container.appendChild(list);
+
+      if (!recommendState.isEnd) {
+        var footer = el('<div class="list-footer"><button type="button" class="btn">加载更多</button></div>');
+        var moreBtn = footer.querySelector('button');
+        moreBtn.addEventListener('click', async function () {
+          moreBtn.disabled = true;
+          moreBtn.textContent = '加载中…';
+          try {
+            var added = await loadRecommendBatch(RECOMMEND_MORE_TARGET);
+            if (token !== requestToken) {
+              return;
+            }
+            if (added.length) {
+              added.forEach(function (item) {
+                list.appendChild(R.card(item));
+              });
+              R.decorate(list);
+              countSpan.textContent = '已加载 ' + recommendState.items.length + ' 条推荐';
+            }
+            if (recommendState.isEnd || !added.length) {
+              footer.remove();
+              toast('没有更多推荐了');
+            } else {
+              moreBtn.disabled = false;
+              moreBtn.textContent = '加载更多';
+            }
+          } catch (error) {
+            moreBtn.disabled = false;
+            moreBtn.textContent = '加载更多';
+            toast(error.message || '加载失败', 'error');
+          }
+        });
+        container.appendChild(footer);
+      }
+
+      setView(container);
     }, 'https://www.zhihu.com/');
   }
 
@@ -1059,7 +1173,7 @@
     var route = parseHash();
     currentRoute = route.name;
     if (force) {
-      cache.clear();
+      clearAllCache();
     }
     document.querySelectorAll('.nav-item').forEach(function (item) {
       item.classList.toggle('active', item.getAttribute('data-route') === route.name);
@@ -1182,7 +1296,7 @@
   document.getElementById('account').addEventListener('click', async function () {
     if (api.session.signedIn) {
       await api.signOut();
-      cache.clear();
+      clearAllCache();
       renderAccount();
       toast('已退出登录');
       render();
